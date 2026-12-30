@@ -1,10 +1,14 @@
 import { Agent, Runner } from "@openai/agents";
+import { z } from "zod";
 import { SkillAgentSet } from "./agents.js";
 import { extractUrls, fetchPage } from "./fetcher.js";
+import { capText } from "./text.js";
 import { OrchestrateResult, Subtask, SubtaskResult } from "./types.js";
 
 let lastModelCallAt = 0;
 const MIN_CALL_INTERVAL_MS = 1500;
+const MAX_SUBTASKS = 12;
+const MAX_URLS_IN_CONTEXT = 3;
 
 async function paceModelCall(): Promise<void> {
   const now = Date.now();
@@ -20,23 +24,29 @@ export class Orchestrator {
     private readonly agents: SkillAgentSet,
     private readonly concurrency = 4,
     private readonly maxTurns = 40,
+    private readonly maxContextChars = 30000,
   ) {
     this.runner = new Runner({ tracingDisabled: true });
   }
 
+  private get resultsBudget(): number {
+    return Math.max(2000, Math.floor(this.maxContextChars / 2));
+  }
+
   async run(task: string, priorContext = ""): Promise<OrchestrateResult> {
-    if (priorContext.length > 25000) {
-      priorContext = `...[truncated] ${priorContext.slice(-25000)}`;
-    }
-    const context = await this.collectContext(task);
-    const fullContext = priorContext
-      ? `${context}\n\n=== PREVIOUS STAGES OUTPUT ===\n${priorContext}`
+    const context = await this.collectContext(task, this.maxContextChars);
+    const prior = priorContext
+      ? capText(priorContext, Math.max(2000, Math.floor(this.maxContextChars * 0.5)))
+      : "";
+    const combinedContext = prior
+      ? `${context}\n\n=== PREVIOUS STAGES OUTPUT ===\n${prior}`
       : context;
+    const fullContext = capText(combinedContext, this.maxContextChars);
     const allResults: SubtaskResult[] = [];
 
     for (const phase of this.agents.phases) {
       console.log(`\n[Phase] ${phase.name}...`);
-      const resultsSoFar = this.resultsBlock(allResults);
+      const resultsSoFar = this.resultsBlock(allResults, this.resultsBudget);
 
       if (phase.planner && phase.worker) {
         try {
@@ -70,11 +80,14 @@ export class Orchestrator {
         }
       } else if (phase.agent) {
         const title = phase.name;
+        const startedAt = Date.now();
+        console.log(`[Agent] ${title}...`);
         try {
           const output = await this.callWithRetry(
             phase.agent,
             `Overall task:\n${task}${fullContext}${resultsSoFar}\n\nProduce: ${phase.name}`,
           );
+          console.log(`[Agent] ${title} — done in ${formatDuration(Date.now() - startedAt)}`);
           allResults.push({
             subtask: {
               id: String(allResults.length + 1),
@@ -86,7 +99,9 @@ export class Orchestrator {
           });
         } catch (error) {
           const message = error instanceof Error ? error.message : String(error);
-          console.warn(`[Phase] ${phase.name} FAILED: ${message}`);
+          console.warn(
+            `[Agent] ${title} — FAILED in ${formatDuration(Date.now() - startedAt)}: ${message}`,
+          );
           allResults.push({
             subtask: {
               id: String(allResults.length + 1),
@@ -102,17 +117,19 @@ export class Orchestrator {
     }
 
     console.log("\nCompiling final report...");
+    const aggregatorStartedAt = Date.now();
     let final: string;
     try {
       final = await this.callWithRetry(
         this.agents.aggregator,
-        `Original task:\n${task}${fullContext}\n\nWork results:\n${this.formatResults(allResults)}\n\nCompose the final detailed report.`,
+        `Original task:\n${task}${fullContext}\n\nWork results:\n${this.formatResults(allResults, this.maxContextChars)}\n\nCompose the final detailed report.`,
       );
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       console.warn(`Aggregator failed: ${message}`);
-      final = `Final report could not be compiled (${message}).\n\nWork results:\n${this.formatResults(allResults)}`;
+      final = `Final report could not be compiled (${message}).\n\nWork results:\n${this.formatResults(allResults, this.maxContextChars)}`;
     }
+    console.log(`Final report — done in ${formatDuration(Date.now() - aggregatorStartedAt)}`);
 
     return { task, subtasks: allResults, final };
   }
@@ -160,8 +177,16 @@ export class Orchestrator {
     resultsSoFar: string,
     plannerAgent: Agent,
   ): Promise<Subtask[]> {
+    const startedAt = Date.now();
+    console.log(`[Plan] ${plannerAgent.name}: asking the planner...`);
     const raw = await this.callWithRetry(plannerAgent, `${task}${context}${resultsSoFar}`);
-    return parseSubtasks(raw, plannerAgent.name);
+    const subtasks = parseSubtasks(raw, plannerAgent.name);
+    console.log(
+      `[Plan] ${plannerAgent.name}: ${subtasks.length} subtask(s) in ${formatDuration(
+        Date.now() - startedAt,
+      )}: ${subtasks.map((s) => s.title).join(" | ")}`,
+    );
+    return subtasks;
   }
 
   private async dispatch(
@@ -183,6 +208,8 @@ export class Orchestrator {
           resultsSoFar,
           subtasks[index],
           workerAgent,
+          index,
+          subtasks.length,
         );
       }
     };
@@ -198,48 +225,62 @@ export class Orchestrator {
     resultsSoFar: string,
     subtask: Subtask,
     workerAgent: Agent,
+    index = 0,
+    total = 1,
   ): Promise<SubtaskResult> {
+    const label = `[Worker ${index + 1}/${total}] ${subtask.title}`;
+    const startedAt = Date.now();
+    console.log(`${label} — started`);
     try {
       const output = await this.callWithRetry(
         workerAgent,
         `Overall task:\n${task}${context}${resultsSoFar}\n\nYour subtask — ${subtask.title}:\n${subtask.description}`,
       );
+      console.log(`${label} — OK in ${formatDuration(Date.now() - startedAt)}`);
       return { subtask, output, ok: true };
     } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      console.warn(`${label} — ERR in ${formatDuration(Date.now() - startedAt)}: ${message}`);
       return {
         subtask,
         output: "",
         ok: false,
-        error: error instanceof Error ? error.message : String(error),
+        error: message,
       };
     }
   }
 
-  private resultsBlock(results: SubtaskResult[]): string {
+  private resultsBlock(results: SubtaskResult[], maxChars?: number): string {
     if (results.length === 0) return "";
-    return `\n\n=== WORK COMPLETED SO FAR ===\n${this.formatResults(results)}\n=== END ===`;
+    return `\n\n=== WORK COMPLETED SO FAR ===\n${this.formatResults(results, maxChars)}\n=== END ===`;
   }
 
-  private formatResults(results: SubtaskResult[]): string {
-    return results
+  private formatResults(results: SubtaskResult[], maxChars?: number): string {
+    const perResult = maxChars
+      ? Math.max(500, Math.floor(maxChars / Math.max(1, results.length)))
+      : Number.POSITIVE_INFINITY;
+    const text = results
       .map((r) =>
         r.ok
-          ? `### ${r.subtask.title}\n${r.output}`
+          ? `### ${r.subtask.title}\n${capText(r.output, perResult)}`
           : `### ${r.subtask.title}\n[ERROR: ${r.error}]`,
       )
       .join("\n\n");
+    return maxChars ? capText(text, maxChars) : text;
   }
 
-  private async collectContext(task: string): Promise<string> {
-    const urls = extractUrls(task);
+  private async collectContext(task: string, maxTotal: number): Promise<string> {
+    const urls = extractUrls(task).slice(0, MAX_URLS_IN_CONTEXT);
     if (urls.length === 0) return "";
 
+    const perUrl = Math.max(2000, Math.floor((maxTotal - 500) / urls.length));
     const blocks: string[] = [];
-    for (const url of urls.slice(0, 1)) {
+    for (const url of urls) {
       try {
         console.log(`Fetching ${url}...`);
-        const page = await fetchPage(url, 15000);
-        blocks.push(`URL: ${page.url}\n${page.text}`);
+        const page = await fetchPage(url, perUrl);
+        const renderedNote = page.rendered ? " (rendered)" : "";
+        blocks.push(`URL: ${page.url}${renderedNote}\n${page.text}`);
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         blocks.push(`URL: ${url}\n[FETCH FAILED: ${message}]`);
@@ -250,8 +291,22 @@ export class Orchestrator {
   }
 }
 
-function parseSubtasks(raw: string, agentName: string): Subtask[] {
-  const cleaned = raw.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, "").trim();
+function formatDuration(ms: number): string {
+  const seconds = Math.round(ms / 100) / 10;
+  return `${seconds}s`;
+}
+
+const RawSubtaskSchema = z
+  .object({
+    title: z.string().optional(),
+    name: z.string().optional(),
+    description: z.string().optional(),
+    task: z.string().optional(),
+  })
+  .passthrough();
+
+export function parseSubtasks(raw: string, agentName: string): Subtask[] {
+  const cleaned = raw.trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, "").trim();
 
   let parsed: unknown;
   try {
@@ -266,10 +321,24 @@ function parseSubtasks(raw: string, agentName: string): Subtask[] {
     throw new Error(`${agentName}: planner did not return a list of subtasks`);
   }
 
-  return parsed.map((item, index) => {
-    const entry = (item ?? {}) as Record<string, unknown>;
-    const title = String(entry.title ?? entry.name ?? `Subtask ${index + 1}`);
-    const description = String(entry.description ?? entry.task ?? "");
+  if (parsed.length > MAX_SUBTASKS) {
+    console.warn(
+      `${agentName}: planner returned ${parsed.length} subtasks, keeping the first ${MAX_SUBTASKS}`,
+    );
+  }
+
+  return parsed.slice(0, MAX_SUBTASKS).map((item, index) => {
+    const result = RawSubtaskSchema.safeParse(item);
+    if (!result.success) {
+      throw new Error(
+        `${agentName}: subtask ${index + 1} has an invalid shape (${result.error.issues
+          .map((issue) => issue.message)
+          .join("; ")})`,
+      );
+    }
+    const entry = result.data;
+    const title = (entry.title ?? entry.name ?? "").trim() || `Subtask ${index + 1}`;
+    const description = (entry.description ?? entry.task ?? "").trim();
     return { id: String(index + 1), title, description };
   });
 }

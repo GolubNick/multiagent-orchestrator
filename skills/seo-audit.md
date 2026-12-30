@@ -1,7 +1,7 @@
 ---
 id: seo-audit
 name: SEO audit
-description: Complete SEO audit of a website: technical, on-page, content, performance and recommendations
+description: Complete SEO audit of a website - technical, on-page, content, performance and recommendations
 keywords: ["seo", "audit", "search", "ranking", "serp", "google", "index", "indexing", "keyword*"]
 ---
 

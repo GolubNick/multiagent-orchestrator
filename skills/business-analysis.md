@@ -1,7 +1,7 @@
 ---
 id: business-analysis
 name: Business analysis
-description: Business analysis of a website or product: model, audience, monetization, funnel, competitors, KPIs, risks and requirements
+description: Business analysis of a website or product - model, audience, monetization, funnel, competitors, KPIs, risks and requirements
 keywords: ["business analysis", "business analyst", "business analytics", "monetization", "monetisation", "funnel", "competitor*", "kpi", "metric*", "requirement*", "value proposition"]
 ---
 

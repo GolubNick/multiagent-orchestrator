@@ -1,7 +1,7 @@
 import { loadConfig } from "./config.js";
 import { buildAgents } from "./agents.js";
 import { Orchestrator } from "./orchestrator.js";
-import { loadSkills, resolveSkill, resolveSkills, Skill } from "./skill.js";
+import { loadSkills, resolveSkills, Skill } from "./skill.js";
 import { appendFile, mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 
@@ -60,7 +60,12 @@ async function main(): Promise<void> {
   for (const skill of selected) {
     console.log(`\n========== SKILL: ${skill.name} ==========`);
     const agents = buildAgents(config, skill, runDir);
-    const orchestrator = new Orchestrator(agents, config.concurrency, config.maxTurns);
+    const orchestrator = new Orchestrator(
+      agents,
+      config.concurrency,
+      config.maxTurns,
+      config.maxContextChars,
+    );
 
     const result = await orchestrator.run(task, priorContext);
 

@@ -15,8 +15,9 @@ decomposes the work into subtasks, executes them in parallel, and compiles a fin
   agent prompts, and result aggregation rules.
 - **Planner → workers → aggregator**: the planner splits a stage into independent
   subtasks, workers execute them in parallel, the aggregator compiles a single report.
-- **Agent tools**: fetching website content by URL, running PowerShell commands, and
-  creating Jira issues via the REST API.
+- **Agent tools**: fetching website content by URL (up to 3 URLs from the task;
+  SPA pages are rendered with Playwright when a browser is available), running shell
+  commands, and creating Jira issues via MCP or the REST API.
 - **Result persistence**: all reports and the generated autotests project are written to
   `results/<timestamp>/`.
 
@@ -61,17 +62,44 @@ AGGREGATOR_MODEL=
 AGGREGATOR_BASE_URL=
 AGGREGATOR_API_KEY=
 
+# Optional: separate model for single-agent phases (falls back to WORKER_*)
+AGENT_PROVIDER=openai
+AGENT_MODEL=
+AGENT_BASE_URL=
+AGENT_API_KEY=
+
 CONCURRENCY=1
 MAX_TURNS=40
+MAX_CONTEXT_CHARS=30000
 SKILLS_DIR=skills
 ```
 
 - `*_PROVIDER`: `openai` (any OpenAI-compatible API) or `ollama`.
-- `CONCURRENCY`: how many subtasks run in parallel (1-2 avoids rate limits).
-- `MAX_TURNS`: agent turn budget per phase. Raise it for long tool-driven phases
-  (e.g. test generation); the previous default of 10 caused `Max turns exceeded`.
+- `CONCURRENCY`: how many subtasks run in parallel (clamped to 1-16; 1-2 avoids rate limits).
+- `MAX_TURNS`: agent turn budget per phase (clamped to 1-200). Raise it for long
+  tool-driven phases (e.g. test generation).
+- `MAX_CONTEXT_CHARS`: prompt budget for website content, previous-stage reports and
+  subtask results (clamped to 2000-200000). Longer texts are truncated in the middle.
+- `AGENT_*`: model for single-agent phases; when unset, `WORKER_*` is used.
+- `DISABLE_RUN_COMMAND=1`: disables the `run_command` tool entirely.
 
-To create issues in Jira (`jira-scope`), add:
+To create issues in Jira (`jira-scope`), use the Atlassian Jira MCP (preferred)
+in `.env`:
+
+```ini
+JIRA_MCP_URL=https://mcp.atlassian.com/v1/mcp/authv2
+JIRA_MCP_CLOUD_ID=
+JIRA_MCP_ACCESS_TOKEN=
+JIRA_MCP_REFRESH_TOKEN=
+JIRA_MCP_EXPIRES_AT=
+JIRA_MCP_CLIENT_ID=
+JIRA_MCP_CLIENT_SECRET=
+```
+
+The access token is refreshed automatically when it expires (using the refresh
+token and client credentials), and the updated values are written back to `.env`
+and to opencode's `mcp-auth.json`. If the MCP is not configured, the tool falls
+back to the Jira REST API:
 
 ```ini
 JIRA_BASE_URL=
@@ -79,7 +107,7 @@ JIRA_EMAIL=
 JIRA_API_TOKEN=
 ```
 
-Create the token in Jira: Profile → Security → API tokens.
+Create a REST token in Jira: Profile → Security → API tokens.
 
 ## Usage
 
@@ -147,7 +175,25 @@ is not installed: `npx playwright install chromium`.
 | `src/types.ts`         | Shared types                                                  |
 
 Stack: TypeScript, `@openai/agents` (agents and tools), `openai` (client),
-`zod` (tool schemas), `dotenv`.
+`zod` (tool schemas), `dotenv`, `yaml` (skill frontmatter), `playwright` (optional
+rendering of SPA pages).
+
+### Development checks
+
+```
+npm run typecheck
+npm run lint
+npm test
+```
+
+### Security notes
+
+- `run_command` executes shell commands (PowerShell on Windows, `/bin/sh` elsewhere)
+  with the current user's rights. Its working directory is restricted to the run's
+  results directory (`results/<timestamp>/`); secret-looking env variables
+  (`*_API_KEY`, `*_TOKEN`, `*_SECRET`, `*_PASSWORD`) are stripped from the child
+  process; timeout is capped at 15 minutes; set `DISABLE_RUN_COMMAND=1` to turn the
+  tool off. This is not a full sandbox: the agent can still touch absolute paths.
 
 ## Error resilience
 

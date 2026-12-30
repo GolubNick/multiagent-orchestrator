@@ -3,10 +3,14 @@ import { execFile } from "node:child_process";
 import path from "node:path";
 import { promisify } from "node:util";
 import { z } from "zod";
+import { buildShellInvocation, resolveCommandCwd, sanitizeEnv } from "./command.js";
 import { AppConfig } from "./config.js";
 import { fetchPage } from "./fetcher.js";
+import { callJiraMcpTool, isJiraMcpConfigured, resolveJiraCloudId } from "./jira-mcp.js";
 import { createModel } from "./model.js";
 import { Skill } from "./skill.js";
+
+const MAX_COMMAND_TIMEOUT_MS = 15 * 60 * 1000;
 
 const execFileAsync = promisify(execFile);
 
@@ -23,57 +27,66 @@ const fetchPageTool = tool({
   },
 });
 
-const runCommandTool = tool({
-  name: "run_command",
-  description:
-    "Execute a shell command via PowerShell on the local machine and return stdout/stderr. Use for running CLI tools (Playwright, npm), creating files, inspecting the project. Supports PowerShell syntax (New-Item, Set-Content, node one-liners). The optional cwd parameter sets the working directory (absolute path); if omitted, the project directory is used. Always use cwd = OUTPUT_DIR/autotests for the autotests project.",
-  parameters: z.object({
-    command: z.string().describe("The PowerShell command to execute"),
-    cwd: z
-      .string()
-      .optional()
-      .describe("Working directory (absolute path). Use for the autotests project (OUTPUT_DIR/autotests)"),
-    timeoutMs: z.number().optional().describe("Timeout in milliseconds, default 600000"),
-  }),
-  execute: async ({ command, cwd, timeoutMs }) => {
-    const ps = `[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; $OutputEncoding=[System.Text.Encoding]::UTF8; ${command}`;
-    const encoded = Buffer.from(ps, "utf16le").toString("base64");
-    try {
-      const { stdout, stderr } = await execFileAsync(
-        "powershell.exe",
-        [
-          "-NoProfile",
-          "-NonInteractive",
-          "-ExecutionPolicy",
-          "Bypass",
-          "-EncodedCommand",
-          encoded,
-        ],
-        {
-          cwd: cwd ?? process.cwd(),
-          timeout: timeoutMs ?? 600000,
+function createRunCommandTool(allowedRoots: string[], baseDir: string) {
+  return tool({
+    name: "run_command",
+    description:
+      "Execute a shell command on the local machine and return stdout/stderr (PowerShell on Windows, /bin/sh on other platforms). Use for running CLI tools (Playwright, npm) and creating files. The optional cwd parameter sets the working directory (absolute path or relative to the output directory); it must stay inside the output directory. By default the output directory (OUTPUT_DIR) is used. Always use cwd = OUTPUT_DIR/autotests for the autotests project.",
+    parameters: z.object({
+      command: z.string().describe("The shell command to execute"),
+      cwd: z
+        .string()
+        .optional()
+        .describe("Working directory (absolute path). Use for the autotests project (OUTPUT_DIR/autotests)"),
+      timeoutMs: z.number().optional().describe("Timeout in milliseconds, default 600000"),
+    }),
+    execute: async ({ command, cwd, timeoutMs }) => {
+      if (process.env.DISABLE_RUN_COMMAND === "1") {
+        return "run_command is disabled (DISABLE_RUN_COMMAND=1).";
+      }
+
+      let resolvedCwd: string;
+      try {
+        resolvedCwd = resolveCommandCwd(cwd, baseDir, allowedRoots);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        return `COMMAND BLOCKED: ${message}`;
+      }
+
+      const requestedTimeout = Number.isFinite(timeoutMs) ? (timeoutMs as number) : 600000;
+      const timeout = Math.min(
+        MAX_COMMAND_TIMEOUT_MS,
+        Math.max(1000, Math.trunc(requestedTimeout)),
+      );
+      const { file, args } = buildShellInvocation(command);
+
+      try {
+        const { stdout, stderr } = await execFileAsync(file, args, {
+          cwd: resolvedCwd,
+          timeout,
           maxBuffer: 50 * 1024 * 1024,
           windowsHide: true,
-        },
-      );
-      const out = `${stdout}\n${stderr}`.trim();
-      return out.length > 30000 ? `${out.slice(0, 30000)}\n...[truncated]` : out;
-    } catch (error) {
-      const e = error as {
-        message?: string;
-        stdout?: string | Buffer;
-        stderr?: string | Buffer;
-      };
-      const toStr = (v?: string | Buffer) => (v ? String(v).slice(-5000) : "");
-      return `COMMAND FAILED: ${e.message}\nSTDOUT: ${toStr(e.stdout)}\nSTDERR: ${toStr(e.stderr)}`;
-    }
-  },
-});
+          env: sanitizeEnv(),
+        });
+        const out = `${stdout}\n${stderr}`.trim();
+        return out.length > 30000 ? `${out.slice(0, 30000)}\n...[truncated]` : out;
+      } catch (error) {
+        const e = error as {
+          message?: string;
+          stdout?: string | Buffer;
+          stderr?: string | Buffer;
+        };
+        const toStr = (v?: string | Buffer) => (v ? String(v).slice(-5000) : "");
+        return `COMMAND FAILED: ${e.message}\nSTDOUT: ${toStr(e.stdout)}\nSTDERR: ${toStr(e.stderr)}`;
+      }
+    },
+  });
+}
 
 const createJiraIssueTool = tool({
   name: "create_jira_issue",
   description:
-    "Create an issue (Epic, Story, Task, Bug) in Jira via the Jira REST API. Requires JIRA_BASE_URL and JIRA_API_TOKEN (plus JIRA_EMAIL for basic auth) env vars. Returns the created issue key and URL.",
+    "Create an issue (Epic, Story, Task, Bug) in Jira. Uses the Atlassian Jira MCP (JIRA_MCP_* env vars) when configured, otherwise the Jira REST API (JIRA_BASE_URL, JIRA_API_TOKEN, optional JIRA_EMAIL). Returns the created issue key and URL.",
   parameters: z.object({
     projectKey: z.string().describe("Jira project key, e.g. PROJ"),
     issueType: z.string().describe("Issue type name, e.g. Epic, Story, Task, Bug"),
@@ -83,6 +96,25 @@ const createJiraIssueTool = tool({
     parentKey: z.string().optional().describe("Parent issue key (e.g. the Epic key) to link stories to"),
   }),
   execute: async ({ projectKey, issueType, summary, description, priority, parentKey }) => {
+    if (isJiraMcpConfigured()) {
+      try {
+        const cloudId = await resolveJiraCloudId();
+        const args: Record<string, unknown> = {
+          cloudId,
+          projectKey,
+          issueTypeName: issueType,
+          summary,
+        };
+        if (description) args.description = description;
+        if (parentKey) args.parent = parentKey;
+        if (priority) args.additional_fields = { priority: { name: priority } };
+        return await callJiraMcpTool("createJiraIssue", args);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        return `Jira MCP create failed: ${message}`;
+      }
+    }
+
     const baseUrl = (process.env.JIRA_BASE_URL ?? "").replace(/\/+$/, "");
     const email = process.env.JIRA_EMAIL ?? "";
     const apiToken = process.env.JIRA_API_TOKEN ?? "";
@@ -160,9 +192,13 @@ export function buildAgents(
 ): SkillAgentSet {
   const plannerModel = createModel(config.planner);
   const workerModel = createModel(config.worker);
+  const agentModel = createModel(config.agent);
   const aggregatorModel = createModel(config.aggregator);
 
-  const autotestsDir = outputDir ? path.join(outputDir, "autotests") : process.cwd();
+  const baseDir = outputDir ? path.resolve(outputDir) : process.cwd();
+  const runCommandTool = createRunCommandTool([baseDir], baseDir);
+
+  const autotestsDir = outputDir ? path.join(outputDir, "autotests") : baseDir;
   const sub = (text: string) => text.replaceAll("OUTPUT_DIR", autotestsDir);
 
   const phases: PhaseAgents[] = skill.phases.map((phase) => {
@@ -190,7 +226,7 @@ export function buildAgents(
     if (phase.agent) {
       agents.agent = new Agent({
         name: phase.name,
-        model: plannerModel,
+        model: agentModel,
         instructions: `${sub(phase.agent)}\n\n${BASE_RULES}`,
         tools: [fetchPageTool, runCommandTool, createJiraIssueTool],
       });

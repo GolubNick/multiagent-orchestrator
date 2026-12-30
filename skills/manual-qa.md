@@ -1,7 +1,7 @@
 ---
 id: manual-qa
 name: Manual QA testing
-description: Manual QA of a product: test plan, test cases, checklists, bug reports and QA summary
+description: Manual QA of a product - test plan, test cases, checklists, bug reports and QA summary
 keywords: ["manual qa", "qa", "test case*", "checklist*", "bug*", "defect*", "regression*", "test plan*", "testing"]
 ---
 

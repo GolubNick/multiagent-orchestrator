@@ -1,5 +1,6 @@
 import { readdir, readFile } from "node:fs/promises";
 import path from "node:path";
+import { parse as parseYaml } from "yaml";
 
 export interface SkillPhase {
   name: string;
@@ -114,18 +115,36 @@ function matchesKeyword(text: string, keyword: string): boolean {
   return new RegExp(`(?<![\\p{L}\\p{N}_])${escaped}(?![\\p{L}\\p{N}_])`, "iu").test(text);
 }
 
-function parseSkill(filename: string, content: string): Skill | null {
-  const fmMatch = content.match(/^---\n([\s\S]*?)\n---/);
-  if (!fmMatch) return null;
-
-  const fm: Record<string, string> = {};
-  for (const line of fmMatch[1].split("\n")) {
+function parseFrontmatter(raw: string): Record<string, unknown> {
+  try {
+    const parsed = parseYaml(raw);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+  } catch {
+    // fall through to the simple key: value parser
+  }
+  const fm: Record<string, unknown> = {};
+  for (const line of raw.split(/\r?\n/)) {
     const idx = line.indexOf(":");
     if (idx > 0) {
       fm[line.slice(0, idx).trim()] = line.slice(idx + 1).trim();
     }
   }
+  return fm;
+}
 
+function fmString(value: unknown): string | undefined {
+  if (value === undefined || value === null) return undefined;
+  const text = String(value).trim();
+  return text || undefined;
+}
+
+export function parseSkill(filename: string, content: string): Skill | null {
+  const fmMatch = content.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n?/);
+  if (!fmMatch) return null;
+
+  const fm = parseFrontmatter(fmMatch[1]);
   const body = content.slice(fmMatch[0].length);
   const sections = parseSections(body, /^##\s+(.+?)\s*$/gm);
 
@@ -146,10 +165,12 @@ function parseSkill(filename: string, content: string): Skill | null {
   const aggregator = sections.get("Aggregator") ?? "";
   if (phases.length === 0 || !aggregator.trim()) return null;
 
+  const fallbackId = filename.replace(/\.md$/, "");
+  const id = fmString(fm.id) ?? fallbackId;
   return {
-    id: fm.id ?? filename.replace(/\.md$/, ""),
-    name: fm.name ?? fm.id ?? filename.replace(/\.md$/, ""),
-    description: fm.description ?? "",
+    id,
+    name: fmString(fm.name) ?? id,
+    description: fmString(fm.description) ?? "",
     keywords: parseKeywords(fm.keywords),
     phases,
     aggregator,
@@ -172,16 +193,22 @@ function parseSections(text: string, regex: RegExp): Map<string, string> {
   return sections;
 }
 
-function parseKeywords(raw?: string): string[] {
-  if (!raw) return [];
+function parseKeywords(raw: unknown): string[] {
+  if (raw === undefined || raw === null) return [];
+  if (Array.isArray(raw)) {
+    return raw.map((item) => String(item).trim()).filter(Boolean);
+  }
+  const text = String(raw).trim();
+  if (!text) return [];
   try {
-    const arr = JSON.parse(raw);
+    const arr: unknown = JSON.parse(text);
     if (Array.isArray(arr)) return arr.map(String);
   } catch {
     // fall through to comma-separated parsing
   }
-  return raw
+  return text
+    .replace(/^\[(.*)\]$/, "$1")
     .split(",")
-    .map((s) => s.trim())
+    .map((s) => s.trim().replace(/^["']|["']$/g, ""))
     .filter(Boolean);
 }
